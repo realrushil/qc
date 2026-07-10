@@ -1,7 +1,7 @@
 import glob, tqdm, wandb, os, json, random, time, jax
 from absl import app, flags
 from ml_collections import config_flags
-from log_utils import setup_wandb, get_exp_name, get_flag_dict, CsvLogger
+from log_utils import setup_wandb, get_exp_name, get_flag_dict, CsvLogger, get_wandb_video
 
 from envs.env_utils import make_env_and_datasets
 from envs.ogbench_utils import make_ogbench_env_and_datasets
@@ -137,7 +137,8 @@ def main(_):
     
     train_dataset = process_train_dataset(train_dataset)
     example_batch = train_dataset.sample(())
-    
+    action_dim = example_batch["actions"].shape[-1]
+
     agent_class = agents[config['agent_name']]
     agent = agent_class.create(
         FLAGS.seed,
@@ -145,6 +146,17 @@ def main(_):
         example_batch['actions'],
         config,
     )
+
+    def log_eval_video(prefix, step):
+        _, _, renders = evaluate(
+            agent=agent,
+            env=eval_env,
+            action_dim=action_dim,
+            num_eval_episodes=0,
+            num_video_episodes=5,
+            video_frame_skip=FLAGS.video_frame_skip,
+        )
+        wandb.log({f'{prefix}/video': get_wandb_video(renders)}, step=step)
 
     # Setup logging.
     prefixes = ["eval", "env"]
@@ -158,6 +170,8 @@ def main(_):
                     for prefix in prefixes},
         wandb_logger=wandb,
     )
+
+    log_eval_video('video/offline_start', step=0)
 
     offline_init_time = time.time()
     # Offline RL
@@ -201,15 +215,16 @@ def main(_):
             )
             logger.log(eval_info, "eval", step=log_step)
 
+    log_eval_video('video/after_offline', step=log_step)
+
     # transition from offline to online
     replay_buffer = ReplayBuffer.create_from_initial_dataset(
         dict(train_dataset), size=max(FLAGS.buffer_size, train_dataset.size + 1)
     )
         
     ob, _ = env.reset()
-    
+
     action_queue = []
-    action_dim = example_batch["actions"].shape[-1]
 
     # Online RL
     update_info = {}
@@ -308,6 +323,8 @@ def main(_):
         # saving
         if FLAGS.save_interval > 0 and i % FLAGS.save_interval == 0:
             save_agent(agent, FLAGS.save_dir, log_step)
+
+    log_eval_video('video/after_online', step=log_step)
 
     end_time = time.time()
 
